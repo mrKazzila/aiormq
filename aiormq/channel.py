@@ -3,7 +3,7 @@ import io
 import logging
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from functools import partial, wraps
 from io import BytesIO
 from random import getrandbits
@@ -24,7 +24,8 @@ from .abc import (
     AbstractChannel, AbstractConnection, ArgumentsType, ChannelFrame,
     ConfirmationFrameType, ConsumerCallback, ConsumerCancelCallback,
     DeliveredMessage, ExceptionType,
-    FrameType, GetResultType, ReturnCallback, RpcReturnType, TimeoutType,
+    FrameType, GetResultType, InvalidContentHeader, ReturnCallback,
+    RpcReturnType, TimeoutType,
 )
 from .base import Base
 from .exceptions import (
@@ -47,6 +48,12 @@ EXCEPTION_MAPPING: Mapping[int, type[AMQPChannelError]] = MappingProxyType({
 
 
 T = TypeVar("T")
+
+# AMQP 0-9-1 reply code "syntax-error": a frame contains illegal values.
+SYNTAX_ERROR = 502
+
+# Methods that precede a content header on the client side.
+ContentMethod = spec.Basic.Deliver | spec.Basic.GetOk | spec.Basic.Return
 
 TaskFunctionType = Callable[..., T]
 
@@ -115,6 +122,9 @@ class Channel(Base, AbstractChannel):
             raise ValueError("Server doesn't support publisher confirms")
 
         self.consumers: dict[str, ConsumerCallback] = {}
+        # The broker expects no answer for a delivery to these consumers.
+        self.__no_ack_consumers: set[str] = set()
+        self.__getter_no_ack = False
         self.confirmations = OrderedDict()
         self.message_id_delivery_tag: dict[str, int] = dict()
 
@@ -136,6 +146,10 @@ class Channel(Base, AbstractChannel):
             maxsize=frame_buffer or 0,
         )
         self.write_queue = connector.write_queue
+        # Calls which wait for a place in the write queue
+        self.__pending_writes = 0
+        self.__no_pending_writes = asyncio.Event()
+        self.__no_pending_writes.set()
         self.on_return_raises = on_return_raises
         self.on_return_callbacks: set[ReturnCallback] = set()
         self.on_consumer_cancel_callbacks: set[
@@ -178,10 +192,25 @@ class Channel(Base, AbstractChannel):
                 raise ChannelInvalidStateError("%r closed" % self)
             yield
 
-    async def _get_frame(self) -> FrameType:
+    async def _get_frame(self) -> FrameType | InvalidContentHeader:
         weight, frame = await self.frames.get()
         self.frames.task_done()
         return frame
+
+    async def _write(self, channel_frame: ChannelFrame) -> None:
+        self.__pending_writes += 1
+        self.__no_pending_writes.clear()
+        try:
+            await self.write_queue.put(channel_frame)
+        finally:
+            self.__pending_writes -= 1
+            if not self.__pending_writes:
+                self.__no_pending_writes.set()
+
+    async def wait_last_write(self) -> None:
+        """Wait until the channel is closed and will not write any frame."""
+        await asyncio.wait([self.closing])
+        await self.__no_pending_writes.wait()
 
     def __str__(self) -> str:
         return str(self.number)
@@ -319,7 +348,7 @@ class Channel(Base, AbstractChannel):
 
             try:
                 await countdown(
-                    self.write_queue.put(
+                    self._write(
                         ChannelFrame.marshall(
                             channel_number=self.number,
                             frames=[frame],
@@ -372,7 +401,7 @@ class Channel(Base, AbstractChannel):
             "Closing channel %r because RPC call %s cancelled", self, frame,
         )
 
-        await self.write_queue.put(
+        await self._write(
             ChannelFrame.marshall(
                 channel_number=self.number,
                 frames=[
@@ -450,8 +479,78 @@ class Channel(Base, AbstractChannel):
                 channel=self,
             )
 
-    async def __get_content_header(self) -> ContentHeader:
-        frame: FrameType = await self._get_frame()
+    def __needs_ack(self, delivery: ContentMethod) -> bool:
+        match delivery:
+            case spec.Basic.Deliver():
+                return delivery.consumer_tag not in self.__no_ack_consumers
+            case spec.Basic.GetOk():
+                return not self.__getter_no_ack
+        # The broker returned a message of this publisher.
+        return False
+
+    async def __refuse_content(
+        self, delivery: ContentMethod, error: Exception,
+    ) -> None:
+        """Reject a message with an invalid content header, close the channel.
+
+        The channel rejects the message without requeue. If the broker put
+        the message back into the queue, each next consumer would fail in
+        the same way. The other channels of the connection stay open.
+        """
+        log.warning(
+            "Content header of %r is invalid on %r. The message is "
+            "rejected without requeue and the channel closes: %s",
+            delivery, self, error,
+        )
+
+        frames: list[Frame] = []
+        delivery_tag = getattr(delivery, "delivery_tag", None)
+
+        if delivery_tag is not None and self.__needs_ack(delivery):
+            frames.append(
+                spec.Basic.Reject(delivery_tag=delivery_tag, requeue=False),
+            )
+
+        frames.append(
+            spec.Channel.Close(
+                reply_code=SYNTAX_ERROR,
+                reply_text="Content header is invalid",
+                class_id=delivery.index >> 16,
+                method_id=delivery.index & 0xFFFF,
+            ),
+        )
+
+        # No other frame must follow Channel.Close on this channel.
+        self._close_exception = error
+        self.__close_event.set()
+
+        await self.write_queue.put(
+            ChannelFrame.marshall(channel_number=self.number, frames=frames),
+        )
+
+        # The broker sends the body and possibly other frames before its
+        # answer. Read them, a full frame queue would block the connection.
+        while True:
+            match await self._get_frame():
+                case spec.Channel.CloseOk():
+                    return
+                case spec.Channel.Close():
+                    await self.write_queue.put(
+                        ChannelFrame.marshall(
+                            channel_number=self.number,
+                            frames=[spec.Channel.CloseOk()],
+                        ),
+                    )
+                    return
+
+    async def __get_content_header(
+        self, delivery: ContentMethod,
+    ) -> ContentHeader:
+        frame = await self._get_frame()
+
+        if isinstance(frame, InvalidContentHeader):
+            await self.__refuse_content(delivery, frame.error)
+            raise frame.error
 
         if not isinstance(frame, ContentHeader):
             raise ValueError(
@@ -470,7 +569,7 @@ class Channel(Base, AbstractChannel):
             log.error("Consumer callback failed", exc_info=exception)
 
     async def _on_deliver_frame(self, frame: spec.Basic.Deliver) -> None:
-        header: ContentHeader = await self.__get_content_header()
+        header: ContentHeader = await self.__get_content_header(frame)
         message = await self._read_content(frame, header)
 
         if frame.consumer_tag is None:
@@ -488,7 +587,7 @@ class Channel(Base, AbstractChannel):
     ) -> None:
         message = None
         if isinstance(frame, spec.Basic.GetOk):
-            header: ContentHeader = await self.__get_content_header()
+            header: ContentHeader = await self.__get_content_header(frame)
             message = await self._read_content(frame, header)
         if isinstance(frame, spec.Basic.GetEmpty):
             message = DeliveredMessage(
@@ -511,7 +610,7 @@ class Channel(Base, AbstractChannel):
         return
 
     async def _on_return_frame(self, frame: spec.Basic.Return) -> None:
-        header: ContentHeader = await self.__get_content_header()
+        header: ContentHeader = await self.__get_content_header(frame)
         message = await self._read_content(frame, header)
         message_id = message.header.properties.message_id
 
@@ -615,7 +714,7 @@ class Channel(Base, AbstractChannel):
             # The queue is a FIFO shared with the connection writer, so a
             # callback that consumes again with the same tag reaches the
             # broker after this answer.
-            await self.write_queue.put(
+            await self._write(
                 ChannelFrame.marshall(
                     channel_number=self.number,
                     frames=[
@@ -642,13 +741,7 @@ class Channel(Base, AbstractChannel):
     async def _on_close_frame(self, frame: spec.Channel.Close) -> None:
         exc: BaseException = exception_by_code(frame)
         self._close_exception = exc
-        with suppress(asyncio.QueueFull):
-            self.write_queue.put_nowait(
-                ChannelFrame.marshall(
-                    channel_number=self.number,
-                    frames=[spec.Channel.CloseOk()],
-                ),
-            )
+        # The connection sends Channel.Close-Ok when this channel is closed.
         self.__close_event.set()
         raise exc
 
@@ -723,6 +816,7 @@ class Channel(Base, AbstractChannel):
         countdown = Countdown(timeout)
         async with countdown.enter_context(self.getter_lock):
             self.getter = self.create_future()
+            self.__getter_no_ack = no_ack
             try:
                 await self.rpc(
                     spec.Basic.Get(queue=queue, no_ack=no_ack),
@@ -790,6 +884,11 @@ class Channel(Base, AbstractChannel):
 
         self.consumers[consumer_tag] = awaitable(consumer_callback)
 
+        if no_ack:
+            self.__no_ack_consumers.add(consumer_tag)
+        else:
+            self.__no_ack_consumers.discard(consumer_tag)
+
         return await self.rpc(
             spec.Basic.Consume(
                 queue=queue,
@@ -801,17 +900,32 @@ class Channel(Base, AbstractChannel):
             timeout=timeout,
         )
 
+    def _check_not_closed_while_writing(self) -> None:
+        """Raise if the channel closed while a frame waited for the queue.
+
+        After a connection loss the queue only releases the waiting calls,
+        nobody sends their frames.
+        """
+        if not self.is_closed:
+            return
+        if not self._closing.cancelled():
+            exc = self._closing.exception()
+            if isinstance(exc, Exception):
+                raise exc
+        raise ChannelInvalidStateError("%r closed" % self)
+
     async def __send_and_drain(self, frame: Frame, *, wait: bool) -> None:
         drain_future = self.create_future() if wait else None
 
         try:
-            await self.write_queue.put(
+            await self._write(
                 ChannelFrame.marshall(
                     frames=[frame],
                     channel_number=self.number,
                     drain_future=drain_future,
                 ),
             )
+            self._check_not_closed_while_writing()
         except BaseException:
             if drain_future is not None:
                 drain_future.cancel()
@@ -964,13 +1078,14 @@ class Channel(Base, AbstractChannel):
                     body_frames += self._split_body(body)
 
                     drain_future = self.create_future() if wait else None
-                    await self.write_queue.put(
+                    await self._write(
                         ChannelFrame.marshall(
                             frames=body_frames,
                             channel_number=self.number,
                             drain_future=drain_future,
                         ),
                     )
+                    self._check_not_closed_while_writing()
                     sent = True
                     if confirmation is not None:
                         confirmation.add_done_callback(forget_message_id)
